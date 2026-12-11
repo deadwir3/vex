@@ -62,7 +62,6 @@ One binary does both jobs. `vex -mode serve` runs the C2 server. `vex -mode agen
 - Process masquerade via `prctl(PR_SET_NAME)` — appears as kernel worker
 - Command line wipe via `/proc/self/mem` stack overwrite
 - Self-delete after exit (`-burn`)
-- Zero disk artifacts — commands execute in memory
 - DNS traffic blends with legitimate queries
 
 ---
@@ -180,29 +179,29 @@ All data is base32-encoded for DNS label safety. Payloads encrypted with AES-256
 |:----------|:-------|
 | DNS channel | All traffic is DNS queries/responses — blends with legitimate traffic |
 | Encryption | ECDH + AES-256-GCM — payload inspection shows nothing |
-| Process name | `[kworker/u8:3-events_unbound]` via `prctl` |
+| Process name | `kworker/0:1-ev` via `prctl` |
 | Command line | Wiped in stack memory via `/proc/self/mem` |
 | Self-destruct | `-burn` removes binary from disk |
-| No disk I/O | Commands execute in memory, results return over DNS |
+| Exec via shell | Commands run through `/bin/sh -c` — standard shell execution |
 | Jitter | Randomized beacon intervals defeat traffic pattern analysis |
 
 ---
 
-### Comparison
+### Trade-offs vs. frameworks
 
-| | vex | Sliver | Havoc | Cobalt Strike |
-|:--|:--:|:--:|:--:|:--:|
-| DNS C2 | only channel | one of many | no | one of many |
-| Zero dependencies | yes | no | no | no |
-| Single binary (server + agent) | yes | no | no | no |
-| Setup complexity | one command | team server + config | server + UI | license + team server |
-| Process masquerade | yes | yes | yes | yes |
-| Self-destruct | yes | no | no | no |
-| Cmdline wipe | yes | no | no | no |
-| Open source | yes | yes | yes | no ($3,500/yr) |
-| Lines of code | ~600 | ~200k | ~100k | closed |
+Vex is a single-purpose DNS-only C2 built for minimal footprint. It is **not** comparable to full C2 frameworks:
 
-Vex is a scalpel. Sliver is a helicopter. Different tools for different jobs.
+| | vex | Sliver / Cobalt Strike |
+|:--|:--|:--|
+| Channels | DNS only | HTTP, HTTPS, DNS, WireGuard, TCP, ... |
+| Payloads | shell exec only | reflective DLL, BOF, shellcode, in-memory .NET |
+| Post-exploit | none | pivoting, port forward, socks proxy, credential harvest |
+| GUI | terminal | web UI / team server |
+| Setup | one command | infrastructure + config |
+| Dependencies | zero (stdlib only) | many |
+| Lines of code | ~1k | 100k+ |
+
+Vex trades breadth for disposability. Drop it, run commands, burn it.
 
 ---
 

